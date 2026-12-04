@@ -567,8 +567,8 @@ static int pcap_read_nocb_remote(pcap_t *p, struct pcap_pkthdr *pkt_header, u_ch
 				/* Interrupted receive. */
 				return 0;
 			}
+			gen_header->plen = ntohl(gen_header->plen);
 		}
-		gen_header->plen = ntohl(gen_header->plen);
 
 		/*
 		 * Validate the rpcap general payload length declared in the
@@ -628,8 +628,12 @@ static int pcap_read_nocb_remote(pcap_t *p, struct pcap_pkthdr *pkt_header, u_ch
 	 *   (i.e. the captured packet) length that fits in the rpcap general
 	 *   payload (not the entire buffer) after the RPCAP_MSG_PACKET header.
 	 */
-	if (rpcap_check_msg_ver(pr->rmt_sockdata, pr->data_ssl, pr->protocol_version,
-	    gen_header, p->errbuf) == -1)
+	/*
+	 * The entire message (header and payload) has already been read
+	 * into p->buffer, so do not call rpcap_check_msg_ver(), which
+	 * would try to discard gen_header->plen bytes from the socket again.
+	 */
+	if (gen_header->ver != pr->protocol_version)
 		return 0;	/* Return 'no packets received' */
 	if (gen_header->type != RPCAP_MSG_PACKET)
 		return 0;	/* Return 'no packets received' */
@@ -1515,6 +1519,7 @@ static int pcap_startcapture_remote(pcap_t *fp)
 	/* Discard the rest of the message. */
 	if (rpcap_discard(pr->rmt_sockctrl, pr->ctrl_ssl, plen, fp->errbuf) == -1)
 		goto error_nodiscard;
+	plen = 0;
 
 	/*
 	 * In case the user does not want to capture RPCAP packets, let's update the filter
@@ -1532,7 +1537,10 @@ static int pcap_startcapture_remote(pcap_t *fp)
 		/* We cannot use 'pcap_setfilter_rpcap' because formally the capture has not been started yet */
 		/* (the 'pr->rmt_capstarted' variable will be updated some lines below) */
 		if (pcap_updatefilter_remote(fp, &fcode) == -1)
+		{
+			pcap_freecode(&fcode);
 			goto error;
+		}
 
 		pcap_freecode(&fcode);
 	}
@@ -1632,6 +1640,7 @@ static int pcap_pack_bpffilter(pcap_t *fp, char *sendbuf, int *sendbufidx, struc
 	struct rpcap_filterbpf_insn *insn;
 	struct bpf_insn *bf_insn;
 	struct bpf_program fake_prog;		/* To be used just in case the user forgot to set a filter */
+	int use_fake_prog = 0;
 	unsigned int i;
 
 	if (prog->bf_len == 0)	/* No filters have been specified; so, let's apply a "fake" filter */
@@ -1640,20 +1649,29 @@ static int pcap_pack_bpffilter(pcap_t *fp, char *sendbuf, int *sendbufidx, struc
 			return -1;
 
 		prog = &fake_prog;
+		use_fake_prog = 1;
 	}
 
 	filter = (struct rpcap_filter *) sendbuf;
 
 	if (sock_bufferize(NULL, sizeof(struct rpcap_filter), NULL, sendbufidx,
 		RPCAP_NETBUF_SIZE, SOCKBUF_CHECKONLY, fp->errbuf, PCAP_ERRBUF_SIZE))
+	{
+		if (use_fake_prog)
+			pcap_freecode(&fake_prog);
 		return -1;
+	}
 
 	filter->filtertype = htons(RPCAP_UPDATEFILTER_BPF);
 	filter->nitems = htonl((int32_t)prog->bf_len);
 
 	if (sock_bufferize(NULL, prog->bf_len * sizeof(struct rpcap_filterbpf_insn),
 		NULL, sendbufidx, RPCAP_NETBUF_SIZE, SOCKBUF_CHECKONLY, fp->errbuf, PCAP_ERRBUF_SIZE))
+	{
+		if (use_fake_prog)
+			pcap_freecode(&fake_prog);
 		return -1;
+	}
 
 	insn = (struct rpcap_filterbpf_insn *) (filter + 1);
 	bf_insn = prog->bf_insns;
@@ -1668,6 +1686,9 @@ static int pcap_pack_bpffilter(pcap_t *fp, char *sendbuf, int *sendbufidx, struc
 		insn++;
 		bf_insn++;
 	}
+
+	if (use_fake_prog)
+		pcap_freecode(&fake_prog);
 
 	return 0;
 }
@@ -1979,7 +2000,7 @@ static int pcap_setsampling_remote(pcap_t *fp)
 	memset(sampling_pars, 0, sizeof(struct rpcap_sampling));
 
 	sampling_pars->method = (uint8_t)fp->rmt_samp.method;
-	sampling_pars->value = (uint16_t)htonl(fp->rmt_samp.value);
+	sampling_pars->value = htonl(fp->rmt_samp.value);
 
 	if (sock_send(pr->rmt_sockctrl, pr->ctrl_ssl, sendbuf, sendbufidx, fp->errbuf,
 	    PCAP_ERRBUF_SIZE) < 0)
@@ -2631,6 +2652,7 @@ pcap_t *pcap_open_rpcap(const char *source, int snaplen, int flags, int read_tim
 	if (source_str == NULL) {
 		pcapint_fmt_errmsg_for_errno(errbuf, PCAP_ERRBUF_SIZE,
 		    errno, "malloc");
+		pcap_close(fp);
 		return NULL;
 	}
 
@@ -2739,7 +2761,7 @@ error:
 	 * We already reported an error; if this gets an error, just
 	 * drive on.
 	 */
-	(void)rpcap_discard(sockctrl, pr->ctrl_ssl, plen, NULL);
+	(void)rpcap_discard(sockctrl, ssl, plen, NULL);
 
 error_nodiscard:
 	if (!active)
@@ -3428,6 +3450,12 @@ int pcap_remoteact_list(char *hostlist, char sep, int size, char *errbuf)
 	temp = activeHosts;
 
 	len = 0;
+	if (size <= 0)
+	{
+		snprintf(errbuf, PCAP_ERRBUF_SIZE, "The string you provided is not able to keep "
+			"the hostnames for all the active connections");
+		return -1;
+	}
 	*hostlist = 0;
 
 	while (temp)
@@ -3454,7 +3482,7 @@ int pcap_remoteact_list(char *hostlist, char sep, int size, char *errbuf)
 			return -1;
 		}
 
-		pcapint_strlcat(hostlist, hoststr, PCAP_ERRBUF_SIZE);
+		pcapint_strlcat(hostlist, hoststr, (size_t)size);
 		hostlist[len - 1] = sep;
 		hostlist[len] = 0;
 
