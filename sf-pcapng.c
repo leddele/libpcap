@@ -200,7 +200,7 @@ struct pcap_ng_if {
 	uint32_t snaplen;		/* snapshot length */
 	uint64_t tsresol;		/* time stamp resolution */
 	tstamp_scale_type_t scale_type;	/* how to scale */
-	uint64_t scale_factor;		/* time stamp scale factor for power-of-10 tsresol */
+	uint64_t scale_factor;		/* time stamp scale factor for power-of-10 tsresol, or shift count for power-of-2 tsresol */
 	int64_t tsoffset;		/* time stamp offset */
 };
 
@@ -251,6 +251,28 @@ struct pcap_ng_sf {
 static void pcap_ng_cleanup(pcap_t *p);
 static int pcap_ng_next_packet(pcap_t *p, struct pcap_pkthdr *hdr,
     u_char **data);
+
+/*
+ * Compute floor((frac * user_tsresol) / 2^tsresol_shift) without
+ * 64-bit unsigned multiplication overflow.
+ *
+ * Preconditions:
+ *   frac < 2^tsresol_shift
+ *   tsresol_shift <= 63
+ *   user_tsresol <= 10^9 (< 2^30)
+ */
+static uint64_t
+scale_bin_frac(uint64_t frac, uint64_t user_tsresol, uint64_t tsresol_shift)
+{
+	if (tsresol_shift < 32)
+		return ((frac * user_tsresol) >> tsresol_shift);
+	else {
+		uint64_t hi = frac >> 32;
+		uint64_t lo = frac & 0xFFFFFFFFU;
+		return ((hi * user_tsresol + ((lo * user_tsresol) >> 32)) >>
+		    (tsresol_shift - 32));
+	}
+}
 
 static int
 read_bytes(FILE *fp, void *buf, size_t bytes_to_read, int fail_on_eof,
@@ -453,7 +475,7 @@ get_optvalue_from_block_data(struct block_cursor *cursor,
 
 static int
 process_idb_options(pcap_t *p, struct block_cursor *cursor, uint64_t *tsresol,
-    int64_t *tsoffset, int *is_binary, char *errbuf)
+    int64_t *tsoffset, int *is_binary, u_int *tsresol_shift_p, char *errbuf)
 {
 	struct option_header *opthdr;
 	void *optvalue;
@@ -529,6 +551,7 @@ process_idb_options(pcap_t *p, struct block_cursor *cursor, uint64_t *tsresol,
 					return (-1);
 				}
 				*is_binary = 1;
+				*tsresol_shift_p = tsresol_shift;
 				*tsresol = ((uint64_t)1) << tsresol_shift;
 			} else {
 				/*
@@ -592,6 +615,7 @@ add_interface(pcap_t *p, struct interface_description_block *idbp,
 	uint64_t tsresol;
 	int64_t tsoffset;
 	int is_binary;
+	u_int tsresol_shift;
 
 	ps = p->priv;
 
@@ -670,19 +694,16 @@ add_interface(pcap_t *p, struct interface_description_block *idbp,
 			 * with a 64-bit size_t, as new_ifaces_size is
 			 * 32 bits.
 			 */
-			if (new_ifaces_size * sizeof (struct pcap_ng_if) < new_ifaces_size) {
+			if ((size_t)new_ifaces_size > SIZE_MAX / sizeof (struct pcap_ng_if)) {
 				/*
-				 * As this fails only with 32-bit size_t,
-				 * the multiplication was 32x32->32, and
-				 * the largest 32-bit value that can safely
-				 * be multiplied by sizeof (struct pcap_ng_if)
-				 * without overflow is the largest 32-bit
-				 * (unsigned) value divided by
+				 * The largest count that can safely be
+				 * multiplied by sizeof (struct pcap_ng_if)
+				 * without overflow is SIZE_MAX divided by
 				 * sizeof (struct pcap_ng_if).
 				 */
 				snprintf(errbuf, PCAP_ERRBUF_SIZE,
-				    "more than %u interfaces in the file",
-				    0xFFFFFFFFU / ((u_int)sizeof (struct pcap_ng_if)));
+				    "more than %zu interfaces in the file",
+				    SIZE_MAX / sizeof (struct pcap_ng_if));
 				return (0);
 			}
 			new_ifaces = realloc(ps->ifaces, new_ifaces_size * sizeof (struct pcap_ng_if));
@@ -708,6 +729,7 @@ add_interface(pcap_t *p, struct interface_description_block *idbp,
 	 */
 	tsresol = 1000000;	/* microsecond resolution */
 	is_binary = 0;		/* which is a power of 10 */
+	tsresol_shift = 0;
 	tsoffset = 0;		/* absolute timestamps */
 
 	/*
@@ -715,7 +737,7 @@ add_interface(pcap_t *p, struct interface_description_block *idbp,
 	 * how to interpret the time stamps for this interface.
 	 */
 	if (process_idb_options(p, cursor, &tsresol, &tsoffset, &is_binary,
-	    errbuf) == -1)
+	    &tsresol_shift, errbuf) == -1)
 		return (0);
 
 	ps->ifaces[new_if_index].tsresol = tsresol;
@@ -736,9 +758,10 @@ add_interface(pcap_t *p, struct interface_description_block *idbp,
 		 * The resolution is greater than what the user wants,
 		 * so we have to scale the timestamps down.
 		 */
-		if (is_binary)
+		if (is_binary) {
+			ps->ifaces[new_if_index].scale_factor = tsresol_shift;
 			ps->ifaces[new_if_index].scale_type = SCALE_DOWN_BIN;
-		else {
+		} else {
 			/*
 			 * Calculate the scale factor.
 			 */
@@ -750,9 +773,10 @@ add_interface(pcap_t *p, struct interface_description_block *idbp,
 		 * The resolution is less than what the user wants,
 		 * so we have to scale the timestamps up.
 		 */
-		if (is_binary)
+		if (is_binary) {
+			ps->ifaces[new_if_index].scale_factor = tsresol_shift;
 			ps->ifaces[new_if_index].scale_type = SCALE_UP_BIN;
-		else {
+		} else {
 			/*
 			 * Calculate the scale factor.
 			 */
@@ -781,6 +805,7 @@ pcap_ng_check_header(const uint8_t *magic, FILE *fp, u_int precision,
 	bpf_u_int32 total_length;
 	bpf_u_int32 byte_order_magic;
 	struct block_header *bhdrp;
+	struct block_trailer *btrlr;
 	struct section_header_block *shbp;
 	pcap_t *p;
 	int swapped = 0;
@@ -880,6 +905,14 @@ pcap_ng_check_header(const uint8_t *magic, FILE *fp, u_int precision,
 		return (NULL);
 	}
 
+	if ((total_length % 4) != 0) {
+		snprintf(errbuf, PCAP_ERRBUF_SIZE,
+		    "Section Header Block in pcapng dump file has a length of %u that is not a multiple of 4",
+		    total_length);
+		*err = 1;
+		return (NULL);
+	}
+
 	/*
 	 * OK, this is a good pcapng file.
 	 * Allocate a pcap_t for it.
@@ -958,6 +991,16 @@ pcap_ng_check_header(const uint8_t *magic, FILE *fp, u_int precision,
 	    total_length - (sizeof(magic_int) + sizeof(total_length) + sizeof(byte_order_magic)),
 	    1, errbuf) == -1)
 		goto fail;
+
+	btrlr = (struct block_trailer *)(p->buffer + total_length - sizeof(struct block_trailer));
+	if (p->swapped)
+		btrlr->total_length = PCAP_BSWAP_32(btrlr->total_length);
+	if (total_length != btrlr->total_length) {
+		snprintf(errbuf, PCAP_ERRBUF_SIZE,
+		    "Section Header Block total length in header %u and trailer %u don't match",
+		    total_length, btrlr->total_length);
+		goto fail;
+	}
 
 	if (p->swapped) {
 		/*
@@ -1255,7 +1298,7 @@ pcap_ng_next_packet(pcap_t *p, struct pcap_pkthdr *hdr, u_char **data)
 			 * XXX - just discard packets from those
 			 * interfaces?
 			 */
-			if (p->linktype != idbp->linktype) {
+			if (p->linktype != linktype_to_dlt(idbp->linktype)) {
 				snprintf(p->errbuf, PCAP_ERRBUF_SIZE,
 				    "an interface has a type %u different from the type of the first interface",
 				    idbp->linktype);
@@ -1430,20 +1473,11 @@ found:
 		 * the quotient of the user-requested resolution and the
 		 * file-supplied resolution.
 		 *
-		 * The file-supplied resolution is a power of 2, so the
-		 * quotient is not an integer, so, in order to do this
-		 * entirely with integer arithmetic, we multiply by the
-		 * user-requested resolution and divide by the file-
-		 * supplied resolution.
-		 *
-		 * XXX - Is there something clever we could do here,
-		 * given that we know that the file-supplied resolution
-		 * is a power of 2?  Doing a multiplication followed by
-		 * a division runs the risk of overflowing, and involves
-		 * two non-simple arithmetic operations.
+		 * The file-supplied resolution is a power of 2 (2^shift),
+		 * so scale without risking 64-bit multiplication overflow.
 		 */
-		frac *= ps->user_tsresol;
-		frac /= ps->ifaces[interface_id].tsresol;
+		frac = scale_bin_frac(frac, ps->user_tsresol,
+		    ps->ifaces[interface_id].scale_factor);
 		break;
 
 	case SCALE_DOWN_DEC:
@@ -1471,26 +1505,11 @@ found:
 		 * The interface resolution is greater than what the user
 		 * wants; convert the fractional part to units of the
 		 * resolution the user requested by multiplying by the
-		 * quotient of the user-requested resolution and the
-		 * file-supplied resolution.  We do that by multiplying
-		 * by the user-requested resolution and dividing by the
-		 * file-supplied resolution, as the quotient might not
-		 * fit in an integer.
-		 *
-		 * The file-supplied resolution is a power of 2, so the
-		 * quotient is not an integer, and neither is its
-		 * reciprocal, so, in order to do this entirely with
-		 * integer arithmetic, we multiply by the user-requested
-		 * resolution and divide by the file-supplied resolution.
-		 *
-		 * XXX - Is there something clever we could do here,
-		 * given that we know that the file-supplied resolution
-		 * is a power of 2?  Doing a multiplication followed by
-		 * a division runs the risk of overflowing, and involves
-		 * two non-simple arithmetic operations.
+		 * user-requested resolution and dividing by 2^shift without
+		 * risking 64-bit multiplication overflow.
 		 */
-		frac *= ps->user_tsresol;
-		frac /= ps->ifaces[interface_id].tsresol;
+		frac = scale_bin_frac(frac, ps->user_tsresol,
+		    ps->ifaces[interface_id].scale_factor);
 		break;
 	}
 #ifdef _WIN32

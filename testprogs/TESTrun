@@ -32204,7 +32204,7 @@ my @filter_reject_tests = (
 	{
 		name => 'shb_option_too_long',
 		savefile => 'shb-option-too-long.pcapng',
-		errstr => 'Failed opening: block total length in header 32 and trailer 808464432 don\'t match',
+		errstr => 'Failed opening: Section Header Block total length in header 52 and trailer 808464432 don\'t match',
 	},
 
 	{
